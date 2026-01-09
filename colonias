@@ -1,0 +1,147 @@
+library(EBImage)
+library(tidyverse)
+
+# -----------------------------------------------------------------
+# PARÂMETROS AJUSTÁVEIS
+# -----------------------------------------------------------------
+THRESHOLD_OFFSET <- 0.1
+MIN_AREA <- 1
+MEDIAN_FILTER_SIZE <- 1
+lado_poco <- 325   # tamanho do recorte de cada poço
+
+# Layout da placa
+n_rows <- 3
+n_cols <- 2
+
+# Matriz de deslocamentos Y (vertical - Linhas)
+# L1, L2, L3 devem ter valores Y crescentes.
+# Ajustei os valores para serem igualmente espaçados.
+desloc_y <- matrix(c(
+  0, 370,     # L1: centro Y ~ 150
+  0, 370,     # L2: centro Y ~ 450
+  0, 370      # L3: centro Y ~ 750
+), nrow = n_rows, ncol = n_cols, byrow = TRUE)
+
+# Matriz de deslocamentos X (horizontal - Colunas)
+# C1 deve ser ~300. C2 deve ser ~700. Este padrão deve ser repetido.
+desloc_x <- matrix(c(
+  0, 0,     # L1
+  400, 400,     # L2
+  800, 800      # L3
+), nrow = n_rows, ncol = n_cols, byrow = TRUE)
+
+# Diretórios
+input_dir <- "microscopia/colonias/"
+output_dir <- "microscopia/colonias_resultados/"
+if (!dir.exists(output_dir)) dir.create(output_dir, recursive = TRUE)
+
+# -----------------------------------------------------------------
+# FUNÇÃO: processar cada poço
+# -----------------------------------------------------------------
+processar_poco <- function(poco_img, nome_poco, nome_imagem) {
+  
+  if (length(dim(poco_img)) >= 3) {
+    img_gray <- poco_img[,,2]  # canal verde
+  } else {
+    img_gray <- poco_img
+  }
+  
+  img_prep <- normalize(img_gray)
+  img_inverted <- normalize(max(img_prep) - img_prep)
+  img_denoised <- EBImage::medianFilter(img_inverted, size = MEDIAN_FILTER_SIZE)
+  
+  colonies_binary <- thresh(img_denoised, w = 32, h = 32, offset = THRESHOLD_OFFSET)
+  
+  kernel_colony <- makeBrush(1, shape = 'Gaussian')
+  colonies_refined <- opening(colonies_binary, kernel_colony)
+  colonies_refined <- closing(colonies_refined, kernel_colony)
+  
+  labeled <- bwlabel(colonies_refined)
+  features <- computeFeatures.shape(labeled)
+  valid <- which(features[,"s.area"] >= MIN_AREA)
+  
+  if (length(valid) == 0) {
+    return(data.frame(Poco = nome_poco, Colonias = 0, Area = NA))
+  }
+  
+  features <- features[valid, , drop = FALSE]
+  
+  mask_filtered <- rmObjects(labeled, setdiff(seq_len(max(labeled)), valid))
+  colorMode(mask_filtered) <- "Grayscale"
+  overlay <- paintObjects(mask_filtered, toRGB(img_gray), col = "#00FF00")
+  writeImage(overlay, file.path(output_dir, paste0("overlay_", nome_imagem, "_", nome_poco, ".png")))
+  
+  data.frame(
+    Poco = nome_poco,
+    Colonias = nrow(features),
+    Area = features[,"s.area"]
+  )
+}
+
+# -----------------------------------------------------------------
+# LOOP PRINCIPAL: Processar todas as imagens
+# -----------------------------------------------------------------
+arquivos <- list.files(input_dir, pattern = "\\.(png|jpg|tif)$", full.names = TRUE)
+todos_resultados <- list()
+
+for (img_path in arquivos) {
+  
+  img_orig <- readImage(img_path)
+  nome_imagem <- tools::file_path_sans_ext(basename(img_path))
+  H <- dim(img_orig)[1]
+  W <- dim(img_orig)[2]
+  
+  resultados <- list()
+  index <- 1
+  
+  for (i in seq_len(n_rows)) {
+    for (j in seq_len(n_cols)) {
+      y_center <- desloc_y[i,j]
+      x_center <- desloc_x[i,j]
+      
+      # Limites do recorte
+      y1 <- round(y_center - lado_poco/2)
+      y2 <- round(y_center + lado_poco/2)
+      x1 <- round(x_center - lado_poco/2)
+      x2 <- round(x_center + lado_poco/2)
+      
+      # Ajuste para não ultrapassar bordas
+      if (y1 < 1) { y1 <- 1; y2 <- min(lado_poco, H) }
+      if (y2 > H) { y2 <- H; y1 <- max(1.5, H - lado_poco + 1.5) }
+      if (x1 < 1) { x1 <- 1; x2 <- min(lado_poco, W) }
+      if (x2 > W) { x2 <- W; x1 <- max(1.5, W - lado_poco + 1.5) }
+      
+      # Ajusta altura = largura
+      h_rec <- y2 - y1 + 1
+      w_rec <- x2 - x1 + 1
+      if (h_rec != w_rec) {
+        dif <- abs(h_rec - w_rec)
+        if (h_rec > w_rec) {
+          x2 <- min(W, x2 + dif)
+        } else {
+          y2 <- min(H, y2 + dif)
+        }
+      }
+      
+      # Recorte final
+      poco <- if(length(dim(img_orig))==3) img_orig[y1:y2, x1:x2, , drop=FALSE] else img_orig[y1:y2, x1:x2]
+      
+      nome_poco <- paste0("L", i, "C", j)
+      resultados[[index]] <- processar_poco(poco, nome_poco, nome_imagem)
+      index <- index + 1
+    }
+  }
+  
+  resultados_df <- do.call(rbind, resultados)
+  resultados_df$Imagem <- nome_imagem
+  todos_resultados[[nome_imagem]] <- resultados_df
+}
+
+# -----------------------------------------------------------------
+# EXPORTAÇÃO FINAL
+# -----------------------------------------------------------------
+final_df <- do.call(rbind, todos_resultados)
+final_df <- final_df[, c("Imagem","Poco","Colonias","Area")]
+write.csv(final_df, file.path(output_dir, "resultados_por_poco.csv"), row.names = FALSE)
+
+cat("Análise completa! Overlays e resultados salvos em:", output_dir, "\n")
